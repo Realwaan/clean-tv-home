@@ -294,7 +294,12 @@
 
   document.addEventListener('visibilitychange', function () {
     document.body.classList.toggle('paused', document.hidden);
-    if (!document.hidden) { TH.tell('/home'); refreshArt(); refreshFeeds(); paintWifi(); resetIdle(); }
+    if (document.hidden) {
+      if (TH.watchingInput()) { TH.leaveInput(); }
+      return;
+    }
+    if (!TH.watchingInput() && TH.silenceBroadcast) { TH.silenceBroadcast(); }
+    TH.tell('/home'); refreshArt(); refreshFeeds(); paintWifi(); resetIdle();
   });
 
   setInterval(function () {
@@ -312,6 +317,7 @@
 
   TH.registerKeys();
   TH.startWatcher();
+  if (TH.silenceBroadcast) { TH.silenceBroadcast(); }
   TH.startClock();
   buildHeader();
   paintWifi();

@@ -317,13 +317,15 @@
         TH.toast('Could not open browser');
       }
     }
-    TH.tell('/watch?id=' + encodeURIComponent(storeId));
-    try {
-      var ac = new tz.ApplicationControl('http://tizen.org/appcontrol/operation/view', target);
-      tz.application.launchAppControl(ac, null, null, fallback);
-    } catch (e) {
-      fallback();
-    }
+    TH.silenceBroadcast(function () {
+      TH.tell('/watch?id=' + encodeURIComponent(storeId));
+      try {
+        var ac = new tz.ApplicationControl('http://tizen.org/appcontrol/operation/view', target);
+        tz.application.launchAppControl(ac, null, null, fallback);
+      } catch (e) {
+        fallback();
+      }
+    });
   };
 
   function launchWebosApp(appId, label) {
@@ -350,14 +352,17 @@
     if (entry.kind === 'hdmi' || entry.kind === 'tv') { return showInput(entry); }
     if (!tz || !tz.application) { return TH.toast('Opening ' + entry.name); }
     function failed() { TH.tell('/home'); TH.toast('Could not open ' + entry.name); }
-    if (entry.storeId === YOUTUBE_STORE_ID) {
-      TH.tell('/leave', function () {
-        try { tz.application.launch(entry.id, null, failed); } catch (e) { failed(); }
-      }, failed);
-      return;
+    function doLaunch() {
+      if (entry.storeId === YOUTUBE_STORE_ID) {
+        TH.tell('/leave', function () {
+          try { tz.application.launch(entry.id, null, failed); } catch (e) { failed(); }
+        }, failed);
+        return;
+      }
+      TH.tell('/watch?id=' + encodeURIComponent(entry.storeId || entry.id));
+      try { tz.application.launch(entry.id, null, failed); } catch (e) { failed(); }
     }
-    TH.tell('/watch?id=' + encodeURIComponent(entry.storeId || entry.id));
-    try { tz.application.launch(entry.id, null, failed); } catch (e) { failed(); }
+    TH.silenceBroadcast(doLaunch);
   };
 
   TH.openNativeHome = function () {
@@ -486,6 +491,46 @@
     }
   };
 
+  // Stop Live TV hardware tuner audio/video on Tizen without muting master TV speakers
+  // (prevents Live TV bleeding behind audio-only apps like Spotify).
+  TH.silenceBroadcast = function (done) {
+    var settled = false;
+    function finish() {
+      if (settled) { return; }
+      settled = true;
+      clearTimeout(guard);
+      if (done) { done(); }
+    }
+    var guard = setTimeout(finish, 600);
+    if (!tz || !tz.tvwindow) { return finish(); }
+
+    function hideOnly() {
+      try { tz.tvwindow.hide(finish, finish, 'MAIN'); } catch (e) { finish(); }
+    }
+
+    var cur = null;
+    try { cur = tz.tvwindow.getSource('MAIN'); } catch (e) {}
+    if (!cur || cur.type !== 'TV') { return hideOnly(); }
+
+    if (!tz.systeminfo) { return hideOnly(); }
+    try {
+      tz.systeminfo.getPropertyValue('VIDEOSOURCE', function (info) {
+        var disc = (info && info.disconnected ? info.disconnected : []).filter(function (s) {
+          return s && s.type === 'HDMI';
+        });
+        var silentSrc = disc[disc.length - 1];
+        if (!silentSrc) { return hideOnly(); }
+        try {
+          tz.tvwindow.setSource(silentSrc, hideOnly, hideOnly, 'MAIN');
+        } catch (e) {
+          hideOnly();
+        }
+      }, hideOnly);
+    } catch (e) {
+      hideOnly();
+    }
+  };
+
   TH.watchingInput = function () { return watchingInput; };
   TH.leaveInput = function () {
     watchingInput = false;
@@ -493,6 +538,6 @@
     document.body.classList.remove('input');
     var box = document.getElementById('hdmi');
     if (box) { box.hidden = true; }
-    try { tz.tvwindow.hide(function () {}, function () {}, 'MAIN'); } catch (e) { /* already hidden */ }
+    TH.silenceBroadcast();
   };
 })(window.TH);
