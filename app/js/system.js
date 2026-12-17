@@ -278,6 +278,25 @@
     x.onerror = x.ontimeout = function () { if (failed) { failed(); } else { TH.startWatcher(); } };
     x.send();
   };
+  var tubePreparing = false;
+  TH.prepareTube = function (done) {
+    if (!tz) { if (done) { done(); } return; }
+    if (tubePreparing) { return; }
+    tubePreparing = true;
+    var settled = false;
+    function finish() {
+      if (settled) { return; }
+      settled = true;
+      tubePreparing = false;
+      if (done) { done(); }
+    }
+    var x = new XMLHttpRequest();
+    x.open('GET', TH.SERVICE_URL + '/prepare-tube');
+    x.timeout = 3500;
+    x.onload = finish;
+    x.onerror = x.ontimeout = finish;
+    try { x.send(); } catch (e) { finish(); }
+  };
   TH.startWatcher = function () {
     if (!tz) { return; }
     try {
@@ -359,8 +378,15 @@
         }, failed);
         return;
       }
-      TH.tell('/watch?id=' + encodeURIComponent(entry.storeId || entry.id));
-      try { tz.application.launch(entry.id, null, failed); } catch (e) { failed(); }
+      function startApp() {
+        TH.tell('/watch?id=' + encodeURIComponent(entry.storeId || entry.id));
+        try { tz.application.launch(entry.id, null, failed); } catch (e) { failed(); }
+      }
+      if (entry.id === 'tUb3Xq7Lm9.Tube') {
+        TH.prepareTube(startApp);
+        return;
+      }
+      startApp();
     }
     TH.silenceBroadcast(doLaunch);
   };

@@ -12,6 +12,12 @@
 var http = require('http');
 var createArtMode = require('./artmode');
 var SELF = 'TvHome0001.Home';
+var STOCK_YT = '111299001912';
+var TUBE_APP = 'tUb3Xq7Lm9.Tube';
+var TUBE_PORT = 8099;
+var TUBE_CHECK_MS = 3000;
+var TUBE_VERIFY_MS = 15000;
+var STANDBY_JUMP_MS = 15000;
 var HIDDEN_GRACE = 250;         // non-Frame: Samsung Home appears almost at once
 var FRAME_HIDDEN_GRACE = 1500;  // Frame: give Art Mode time to report before reclaiming
 var APP_GRACE = 2500;
@@ -32,11 +38,16 @@ var bootUntil = 0;
 var bootDone = false;
 var bootFallback = null;
 var bootTimer = null;
+var lastTickAt = 0;
+var tubeCheckAt = 0;
+var tubeCheckBusy = false;
 var state = {
   watched: null, seen: false, leaving: false,
   apps: [], running: {}, selfVisible: null, hiddenSince: 0,
   watchedHiddenSince: 0, watchAt: 0, lastLaunch: 0, last: null,
   epoch: 0, heartbeats: 0,
+  tube: { trusted: false, bootAt: 0, beforeLaunchBootAt: 0, pendingVerify: false,
+    verifyUntil: 0, lastResetAt: 0, resets: 0, lastNote: null },
   guard: { capability: 'unknown', artMode: 'unknown', pending: null,
     lastBlocked: null, launchCalls: 0, history: [] }
 };
@@ -111,6 +122,151 @@ function get(path, cb) {
     });
     req.on('error', function () { finish(null, false); });
   } catch (e) { finish(null, false); }
+}
+function del(path, cb) {
+  var settled = false, req = null;
+  var timer = setTimeout(function () {
+    finish(false);
+    if (req) { req.destroy(); }
+  }, 1500);
+  function finish(ok) {
+    if (settled) { return; }
+    settled = true; clearTimeout(timer); cb(ok);
+  }
+  try {
+    req = http.request({ host: '127.0.0.1', port: 8001, path: path, method: 'DELETE' }, function (res) {
+      res.resume();
+      res.on('end', function () { finish(res.statusCode >= 200 && res.statusCode < 300); });
+      res.on('error', function () { finish(false); });
+    });
+    req.on('error', function () { finish(false); });
+    req.end();
+  } catch (e) { finish(false); }
+}
+function readTubeBoot(cb) {
+  var settled = false, req = null;
+  var timer = setTimeout(function () {
+    finish({ reachable: false, bootAt: 0, latestAddressAt: 0 });
+    if (req) { req.destroy(); }
+  }, 1200);
+  function finish(info) {
+    if (settled) { return; }
+    settled = true; clearTimeout(timer); cb(info);
+  }
+  try {
+    req = http.get({ host: '127.0.0.1', port: TUBE_PORT, path: '/__tube/boot' }, function (res) {
+      var body = '';
+      res.on('data', function (chunk) {
+        body += chunk;
+        if (body.length > 524288) { finish({ reachable: true, bootAt: 0, latestAddressAt: 0 }); req.destroy(); }
+      });
+      res.on('error', function () { finish({ reachable: false, bootAt: 0, latestAddressAt: 0 }); });
+      res.on('end', function () {
+        if (res.statusCode !== 200) { finish({ reachable: false, bootAt: 0, latestAddressAt: 0 }); return; }
+        var bootAt = 0, latestAddressAt = 0;
+        try {
+          var parsed = JSON.parse(body);
+          var log = parsed && Array.isArray(parsed.log) ? parsed.log : [];
+          for (var i = 0; i < log.length; i++) {
+            var item = log[i];
+            if (!item || typeof item.at !== 'number') { continue; }
+            if (item.what === 'page' && /fetch patched by the userscript/i.test(item.text || '')) {
+              if (item.at > bootAt) { bootAt = item.at; }
+            } else if (item.what === 'address') {
+              if (item.at > latestAddressAt) { latestAddressAt = item.at; }
+            }
+          }
+        } catch (e) {}
+        finish({ reachable: true, bootAt: bootAt, latestAddressAt: latestAddressAt });
+      });
+    });
+    req.on('error', function () { finish({ reachable: false, bootAt: 0, latestAddressAt: 0 }); });
+  } catch (e) { finish({ reachable: false, bootAt: 0, latestAddressAt: 0 }); }
+}
+function invalidateTube(note) {
+  if (state.tube.trusted || state.tube.lastNote !== note) {
+    state.tube.lastNote = note;
+  }
+  state.tube.trusted = false;
+}
+function checkTubeHealth(now) {
+  if (tubeCheckBusy || now - tubeCheckAt < TUBE_CHECK_MS) { return; }
+  if (state.apps.indexOf(TUBE_APP) === -1 && !state.tube.pendingVerify) { return; }
+  tubeCheckAt = now;
+  tubeCheckBusy = true;
+  appStatus(STOCK_YT, function (stock) {
+    if (stock && stock.visible) {
+      invalidateTube('stock-visible');
+    } else if (stock && !stock.running) {
+      invalidateTube('cobalt-stopped');
+    }
+    if (state.tube.pendingVerify) {
+      if (Date.now() > state.tube.verifyUntil) {
+        state.tube.pendingVerify = false;
+        invalidateTube('verify-timeout');
+        tubeCheckBusy = false;
+        return;
+      }
+      readTubeBoot(function (info) {
+        if (info.reachable && info.bootAt > state.tube.beforeLaunchBootAt && info.latestAddressAt <= info.bootAt) {
+          state.tube.trusted = true;
+          state.tube.bootAt = info.bootAt;
+          state.tube.pendingVerify = false;
+          state.tube.lastNote = 'verified-adfree';
+        }
+        tubeCheckBusy = false;
+      });
+      return;
+    }
+    tubeCheckBusy = false;
+  });
+}
+function prepareTube(cb) {
+  var done = false;
+  var guard = setTimeout(function () { finish({ ok: true, reset: false, reason: 'timeout' }); }, 3000);
+  function finish(result) {
+    if (done) { return; }
+    done = true; clearTimeout(guard); cb(result);
+  }
+  appStatus(STOCK_YT, function (stock) {
+    readTubeBoot(function (info) {
+      var prevBootAt = info.bootAt || state.tube.bootAt || 0;
+      var staleNetwork = info.reachable && info.latestAddressAt > info.bootAt;
+      var verifiedRunning = !!(stock && stock.running && !stock.visible && state.tube.trusted &&
+        info.reachable && info.bootAt > 0 && info.bootAt >= state.tube.bootAt && !staleNetwork);
+      if (verifiedRunning) {
+        finish({ ok: true, reset: false, reason: 'already-verified' });
+        return;
+      }
+      function armVerify(wasReset, reason) {
+        state.tube.trusted = false;
+        state.tube.beforeLaunchBootAt = prevBootAt;
+        state.tube.pendingVerify = true;
+        state.tube.verifyUntil = Date.now() + TUBE_VERIFY_MS;
+        state.tube.lastNote = reason;
+        finish({ ok: true, reset: wasReset, reason: reason });
+      }
+      if (!stock || !stock.running) {
+        armVerify(false, 'cold-start');
+        return;
+      }
+      // Stock YouTube or an unverified/post-standby Cobalt container owns com.samsung.tv.cobalt-yt.
+      // Close it via Samsung's standard local REST API before launching ad-free Tube.
+      del('/api/v2/applications/' + encodeURIComponent(STOCK_YT), function () {
+        state.tube.resets += 1;
+        state.tube.lastResetAt = Date.now();
+        var deadline = Date.now() + 2400;
+        function waitStopped() {
+          if (done || Date.now() >= deadline) { armVerify(true, 'cleared-stock-cobalt'); return; }
+          appStatus(STOCK_YT, function (after) {
+            if (!after || !after.running) { armVerify(true, 'cleared-stock-cobalt'); return; }
+            setTimeout(waitStopped, 250);
+          });
+        }
+        setTimeout(waitStopped, 250);
+      });
+    });
+  });
 }
 function appStatus(id, cb) {
   get('/api/v2/applications/' + encodeURIComponent(id), function (value, unavailable) {
@@ -268,7 +424,13 @@ function launchSelf(why) {
 
 function tick() {
   state.heartbeats += 1;
-  if (!watcherEnabled() || state.leaving || busy || pending || Date.now() < bootUntil || !permitted()) { return; }
+  var tickNow = Date.now();
+  if (lastTickAt && tickNow - lastTickAt > STANDBY_JUMP_MS) {
+    invalidateTube('standby-wake');
+  }
+  lastTickAt = tickNow;
+  checkTubeHealth(tickNow);
+  if (!watcherEnabled() || state.leaving || busy || pending || tickNow < bootUntil || !permitted()) { return; }
   busy = true;
   var number = ++scanNumber, epoch = state.epoch, finished = false;
   var watchdog = setTimeout(done, 2000);
@@ -410,6 +572,13 @@ module.exports.onStart = function () {
   server = http.createServer(function (req, res) {
     var url = require('url').parse(req.url, true), query = url.query;
     if (url.pathname === '/control/home') { controlHome(req, res); return; }
+    if (url.pathname === '/prepare-tube') {
+      prepareTube(function (result) {
+        res.writeHead(200, { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(result));
+      });
+      return;
+    }
     if (url.pathname === '/startup' && typeof query.data === 'string' && query.data.length <= 4096) {
       try {
         var trace = JSON.parse(query.data);

@@ -60,6 +60,16 @@ function checkStatic() {
     assert.equal(code.match(/=>/)?.length || 0, 0, `${f} must stay ES5 (no arrow functions)`);
   }
 
+  const serviceDir = path.join(ROOT, 'app', 'service');
+  for (const f of fs.readdirSync(serviceDir)) {
+    if (!f.endsWith('.js')) continue;
+    const full = path.join(serviceDir, f);
+    execFileSync(process.execPath, ['--check', full]);
+    const code = stripComments(fs.readFileSync(full, 'utf8'));
+    assert.equal(code.match(/\b(const|let)\s+/)?.length || 0, 0, `service/${f} must stay ES5`);
+    assert.equal(code.match(/=>/)?.length || 0, 0, `service/${f} must stay ES5`);
+  }
+
   const tvCastHtml = fs.readFileSync(path.join(ROOT, 'remote', 'public', 'tv-cast.html'), 'utf8');
   const tvCastScript = tvCastHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1] || '';
   const strippedTvCast = stripComments(tvCastScript);
